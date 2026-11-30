@@ -1,0 +1,192 @@
+//@version=6
+indicator("Symbiosis XGBoost Lite [The Quant Science]", overlay=true, max_labels_count=500)
+
+string model_payload = input.string("", title="XGBoost Matrix", group="SETTINGS")
+
+type MatrixWrapper
+    matrix<float> m
+
+parse_full_payload(string payload) =>
+    float cfg_tp = 2.5
+    float cfg_sl = 1.0
+    int cfg_bars = 15
+    float cfg_pct_dist = 0.0
+    
+    string clean_payload = payload
+    array<MatrixWrapper> forest = array.new<MatrixWrapper>(0)
+    
+    if payload != "" 
+        if str.startswith(payload, "CFG:")
+            array<string> cfg_split = str.split(payload, "#")
+            if array.size(cfg_split) > 1
+                string header_str = str.replace(array.get(cfg_split, 0), "CFG:", "")
+                clean_payload := array.get(cfg_split, 1)
+                
+                array<string> cfg_values = str.split(header_str, ",")
+                if array.size(cfg_values) >= 4
+                    float parsed_tp   = str.tonumber(array.get(cfg_values, 0))
+                    float parsed_sl   = str.tonumber(array.get(cfg_values, 1))
+                    float parsed_bars = str.tonumber(array.get(cfg_values, 2))
+                    float parsed_pct  = str.tonumber(array.get(cfg_values, 3))
+                    
+                    cfg_tp       := not na(parsed_tp) ? parsed_tp : cfg_tp
+                    cfg_sl       := not na(parsed_sl) ? parsed_sl : cfg_sl
+                    cfg_bars     := not na(parsed_bars) and int(parsed_bars) > 0 ? int(parsed_bars) : cfg_bars
+                    cfg_pct_dist := not na(parsed_pct) ? parsed_pct : cfg_pct_dist
+        
+        array<string> trees_str = str.split(clean_payload, "|")
+        int total_trees = array.size(trees_str)
+        
+        if total_trees > 0
+            for i = 0 to total_trees - 1
+                string tree_item = array.get(trees_str, i)
+                if str.length(tree_item) > 0
+                    array<string> nodes_str = str.split(tree_item, ";")
+                    int node_count = array.size(nodes_str)
+                    
+                    if node_count > 0
+                        matrix<float> m = matrix.new<float>(node_count, 4, 0.0)
+                        for j = 0 to node_count - 1
+                            string node_item = array.get(nodes_str, j)
+                            if str.length(node_item) > 0
+                                array<string> parts = str.split(node_item, ":")
+                                if array.size(parts) >= 4
+                                    matrix.set(m, j, 0, nz(str.tonumber(array.get(parts, 0)), -1.0))
+                                    matrix.set(m, j, 1, nz(str.tonumber(array.get(parts, 1)), 0.0))
+                                    matrix.set(m, j, 2, nz(str.tonumber(array.get(parts, 2)), 0.0))
+                                    matrix.set(m, j, 3, nz(str.tonumber(array.get(parts, 3)), 0.0))
+                        array.push(forest, MatrixWrapper.new(m))
+            
+    [forest, cfg_tp, cfg_sl, cfg_bars, cfg_pct_dist]
+
+[parsed_forest, tp_mult, sl_mult, max_bars_in_trade, pct_distance] = parse_full_payload(model_payload)
+
+// --- CALCOLO FEATURE LITE (4 Feature fisse allineate al backend) ---
+ema_20 = ta.ema(close, 20)
+dist_ema_pct = (close - ema_20) / (ema_20 + 1e-8)
+
+hl_range = high - low
+close_location = hl_range == 0 ? 0.5 : (close - low) / hl_range
+
+vol_sma20 = ta.sma(volume, 20)
+volume_ratio = vol_sma20 == 0 ? 1.0 : volume / vol_sma20
+
+returns = (close - close[1]) / (close[1] + 1e-8)
+std_vol = ta.stdev(returns, 20)
+
+f_get_feature(int feat_idx) =>
+    float val = 0.0
+    switch feat_idx
+        0 => val := dist_ema_pct
+        1 => val := close_location
+        2 => val := volume_ratio
+        3 => val := std_vol
+    val
+
+eval_tree(matrix<float> t) =>
+    int curr_node = 0
+    float pred_val = 0.0
+    for step = 0 to 50
+        float f_idx = matrix.get(t, curr_node, 0)
+        if f_idx == -1.0
+            pred_val := matrix.get(t, curr_node, 1)
+            break
+        float thresh = matrix.get(t, curr_node, 1)
+        float left_c = matrix.get(t, curr_node, 2)
+        float right_c = matrix.get(t, curr_node, 3)
+        float f_val = f_get_feature(int(f_idx))
+        curr_node := int(f_val <= thresh ? left_c : right_c)
+    pred_val
+
+f_predict_proba() =>
+    float sum_val = 0.0
+    int total_trees = array.size(parsed_forest)
+    if total_trees > 0
+        for i = 0 to total_trees - 1
+            MatrixWrapper mw = array.get(parsed_forest, i)
+            sum_val += eval_tree(mw.m)
+    1.0 / (1.0 + math.exp(-sum_val))
+
+// --- MACCHINA A STATI E SEGNALI (CANDELA CHIUSA) ---
+var float model_prob = na
+var bool in_trade = false
+var float entry_price = na
+var float active_sl_line = na
+var float active_tp_line = na
+var int entry_bar_index = na
+var int last_signal_bar = -999
+var int last_close_bar  = -999
+
+bool trigger_entry = false
+bool close_signal = false
+
+if barstate.isconfirmed
+    model_prob := f_predict_proba()
+    
+    bool raw_buy_signal = not na(model_prob) and model_prob >= 50
+    bool distance_filter = (pct_distance == 0.0) or (math.abs(dist_ema_pct) >= pct_distance)
+    
+    // 1. VERIFICA USCITE (TP / SL / TIME)
+    bool tp_hit = in_trade and not na(active_tp_line) and high >= active_tp_line
+    bool sl_hit = in_trade and not na(active_sl_line) and low <= active_sl_line
+    bool time_hit = in_trade and not na(entry_bar_index) and (bar_index - entry_bar_index >= max_bars_in_trade)
+
+    bool current_exit = tp_hit or sl_hit or time_hit
+
+    if current_exit
+        close_signal := true
+        last_close_bar := bar_index
+        in_trade := false
+        entry_price := na
+        active_sl_line := na
+        active_tp_line := na
+        entry_bar_index := na
+        
+
+    // 2. COOLDOWN & SEGNALI
+    bool cooldown_ok = (last_close_bar == -999) or ((bar_index - last_close_bar) >= 1)
+    bool signal_condition = raw_buy_signal and distance_filter and (bar_index - last_signal_bar > 1) and cooldown_ok
+
+    // 3. APERTURA NUOVO TRADE
+    if signal_condition and not in_trade and not current_exit
+        last_signal_bar := bar_index
+        in_trade := true
+        entry_price := close
+        entry_bar_index := bar_index
+        
+        // Protezione anti-zero sulla volatilità
+        float current_vol = math.max(std_vol, 0.001)
+        active_sl_line := entry_price - (entry_price * current_vol * sl_mult)
+        active_tp_line := entry_price + (entry_price * current_vol * tp_mult)
+        
+        trigger_entry := true
+        
+// --- PLOT E GRAFICA ---
+plotshape(trigger_entry, title="XGBoost Entry", style=shape.circle, location=location.belowbar, color=#00FF66, text="[XGB LITE]", textcolor=color.rgb(196, 213, 133), size=size.tiny)
+plotshape(close_signal, title="XGBoost Exit", style=shape.xcross, location=location.abovebar, color=#FF0000, text="[EXIT]", textcolor=color.rgb(255, 133, 133), size=size.tiny)
+
+p_entry = plot(in_trade ? entry_price : na, title="Prezzo d'Ingresso", color=#00FF66, linewidth=1, style=plot.style_linebr)
+
+p_tp20  = plot(in_trade ? entry_price + (active_tp_line - entry_price) * 0.20 : na, color=color.new(#00ff66, 100), style=plot.style_linebr)
+p_tp40  = plot(in_trade ? entry_price + (active_tp_line - entry_price) * 0.40 : na, color=color.new(#00ff66, 100), style=plot.style_linebr)
+p_tp60  = plot(in_trade ? entry_price + (active_tp_line - entry_price) * 0.60 : na, color=color.new(#00ff66, 100), style=plot.style_linebr)
+p_tp80  = plot(in_trade ? entry_price + (active_tp_line - entry_price) * 0.80 : na, color=color.new(#00ff66, 100), style=plot.style_linebr)
+p_tp    = plot(in_trade ? active_tp_line : na, title="TP Fluo", color=#0dff00, linewidth=1, style=plot.style_linebr)
+
+p_sl20  = plot(in_trade ? entry_price - (entry_price - active_sl_line) * 0.20 : na, color=color.new(#ff0000, 100), style=plot.style_linebr)
+p_sl40  = plot(in_trade ? entry_price - (entry_price - active_sl_line) * 0.40 : na, color=color.new(#ff0000, 70), style=plot.style_linebr)
+p_sl60  = plot(in_trade ? entry_price - (entry_price - active_sl_line) * 0.60 : na, color=color.new(#ff0000, 82), style=plot.style_linebr)
+p_sl80  = plot(in_trade ? entry_price - (entry_price - active_sl_line) * 0.80 : na, color=color.new(#ff0000, 91), style=plot.style_linebr)
+p_sl    = plot(in_trade ? active_sl_line : na, title="SL Fluo", color=#ff0000, linewidth=1, style=plot.style_linebr)
+
+fill(p_entry, p_tp20, color=color.new(#00ff66, 55))
+fill(p_tp20,  p_tp40, color=color.new(#00ff66, 70))
+fill(p_tp40,  p_tp60, color=color.new(#00ff66, 82))
+fill(p_tp60,  p_tp80, color=color.new(#00ff66, 91))
+fill(p_tp80,  p_tp,   color=color.new(#00ff66, 97))
+
+fill(p_entry, p_sl20, color=color.new(#ff0000, 55))
+fill(p_sl20,  p_sl40, color=color.new(#ff0000, 70))
+fill(p_sl40,  p_sl60, color=color.new(#ff0000, 82))
+fill(p_sl60,  p_sl80, color=color.new(#ff0000, 91))
+fill(p_sl80,  p_sl,   color=color.new(#ff0000, 97))
